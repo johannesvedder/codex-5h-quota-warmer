@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,13 +19,14 @@ import (
 )
 
 const (
-	pluginID       = "codex-5h-quota-warmer"
-	pluginName     = "Codex Five-Hour Quota Warmer"
-	pluginVersion  = "0.2.0"
-	maxLogsDefault    = 200
-	maxSchedules      = 48
-	maxCredentials    = 1000
-	manualRunInterval = time.Minute
+	pluginID           = "codex-5h-quota-warmer"
+	pluginName         = "Codex Five-Hour Quota Warmer"
+	pluginVersion      = "0.2.0"
+	maxLogsDefault     = 200
+	maxSchedules       = 48
+	maxCredentials     = 1000
+	manualRunInterval  = time.Minute
+	scheduleClockCheck = 15 * time.Second
 )
 
 var globalWarmer = newWarmer()
@@ -45,9 +48,10 @@ type schedule struct {
 }
 
 type scheduledRun struct {
-	ID   string    `json:"id"`
-	At   string    `json:"at"`
-	Time time.Time `json:"time"`
+	ID       string    `json:"id"`
+	At       string    `json:"at"`
+	BaseTime time.Time `json:"base_time"`
+	Time     time.Time `json:"time"`
 }
 
 type warmResult struct {
@@ -257,8 +261,14 @@ func (w *warmer) Configure(cfg pluginConfig) {
 	}
 	w.Stop()
 	w.mu.Lock()
+	pending := w.planned.Time
+	if !cfg.Enabled || cfg.Timezone != w.config.Timezone || !reflect.DeepEqual(cfg.Schedules, w.config.Schedules) {
+		pending = time.Time{}
+	}
+	var recoveredFromDisk bool
 	w.config = cfg
 	if w.stateFile != cfg.StateFile {
+		pending = time.Time{}
 		state, loaded, errLoad := loadRunState(cfg.StateFile)
 		w.stateFile = cfg.StateFile
 		w.stateLocked = errLoad != nil
@@ -270,11 +280,16 @@ func (w *warmer) Configure(cfg pluginConfig) {
 			w.lastSource = state.LastSource
 			w.lastResults = state.LastResults
 			w.logs = state.Logs
+			if cfg.Enabled {
+				pending = state.NextScheduledAt
+				recoveredFromDisk = !pending.IsZero()
+			}
 			if len(w.logs) > cfg.MaxLogEntries {
 				w.logs = append([]logEntry(nil), w.logs[len(w.logs)-cfg.MaxLogEntries:]...)
 			}
 		}
 	}
+	w.planned = scheduledRun{Time: pending}
 	loadError := w.stateError
 	if cfg.Enabled {
 		w.stop = make(chan struct{})
@@ -293,7 +308,7 @@ func (w *warmer) Configure(cfg pluginConfig) {
 	if !cfg.Enabled {
 		return
 	}
-	go w.runScheduleLoop(cfg, stop, done)
+	go w.runScheduleLoop(cfg, pending, recoveredFromDisk, stop, done)
 }
 
 func (w *warmer) Stop() {
@@ -312,84 +327,153 @@ func (w *warmer) Stop() {
 	}
 }
 
-func (w *warmer) runScheduleLoop(cfg pluginConfig, stop <-chan struct{}, done chan<- struct{}) {
+func (w *warmer) runScheduleLoop(cfg pluginConfig, pending time.Time, recoveredFromDisk bool, stop <-chan struct{}, done chan<- struct{}) {
 	defer close(done)
-	for {
-		next, okNext := nextScheduledRun(cfg, time.Now())
-		if !okNext {
-			select {
-			case <-stop:
-				return
-			case <-time.After(24 * time.Hour):
-				continue
-			}
+	now := time.Now()
+	next, okNext := nextScheduledRun(cfg, now)
+	if !okNext {
+		return
+	}
+	if saved, ok := restoreScheduledRun(cfg, pending); ok {
+		next = saved
+	}
+	w.planSchedule(next)
+	startupReadyAt := now.Add(scheduleClockCheck)
+	if recoveredFromDisk && next.Time.Before(startupReadyAt) {
+		// The plugin registers before CLIProxyAPI initializes its auth manager and executors.
+		if !waitForScheduledTime(startupReadyAt, stop) {
+			return
 		}
-		wait := time.Until(next.Time)
-		if wait < 0 {
+	}
+	for {
+		if !waitForScheduledTime(next.Time, stop) {
+			return
+		}
+		now = time.Now()
+		if now.Before(next.Time) {
 			continue
 		}
-		w.mu.Lock()
-		alreadyPlanned := w.planned.ID == next.ID && w.planned.Time.Equal(next.Time)
-		w.planned = next
-		w.mu.Unlock()
-		if !alreadyPlanned {
-			w.recordLog("info", "schedule.planned", "Next Codex warm-up scheduled", map[string]any{
-				"schedule_id":  next.ID,
-				"scheduled_at": next.Time.Format(time.RFC3339),
-			})
+		due := latestDueSchedule(cfg, next, now)
+		following, okNext := nextScheduledRun(cfg, now)
+		if !okNext {
+			return
 		}
-		timer := time.NewTimer(wait)
+		if !w.advanceSchedule(following) {
+			if !waitForScheduledTime(now.Add(scheduleClockCheck), stop) {
+				return
+			}
+			continue
+		}
+		w.runScheduled(due, now)
+		next = following
+	}
+}
+
+func restoreScheduledRun(cfg pluginConfig, saved time.Time) (scheduledRun, bool) {
+	if saved.IsZero() {
+		return scheduledRun{}, false
+	}
+	var legacy scheduledRun
+	for _, candidate := range nextRuns(cfg, saved.Add(-time.Nanosecond)) {
+		if candidate.Time.Equal(saved) {
+			return candidate, true
+		}
+		// Older state files saved the configured time before delays were added.
+		if candidate.BaseTime.Equal(saved) {
+			legacy = candidate
+		}
+	}
+	return legacy, !legacy.Time.IsZero()
+}
+
+func (w *warmer) planSchedule(next scheduledRun) {
+	w.mu.Lock()
+	w.planned = next
+	w.mu.Unlock()
+	w.recordLog("info", "schedule.planned", "Next Codex warm-up scheduled", map[string]any{
+		"configured_at": next.BaseTime.Format(time.RFC3339),
+		"scheduled_at": next.Time.Format(time.RFC3339),
+	})
+}
+
+func (w *warmer) advanceSchedule(following scheduledRun) bool {
+	w.mu.Lock()
+	pending := w.planned
+	w.planned = following
+	err := w.persistLocked()
+	if err != nil {
+		w.planned = pending
+	}
+	w.mu.Unlock()
+	if err != nil {
+		w.logStateFailure(err.Error())
+		return false
+	}
+	w.planSchedule(following)
+	return true
+}
+
+func latestDueSchedule(cfg pluginConfig, pending scheduledRun, now time.Time) scheduledRun {
+	// Daily schedules only need to be scanned across the last few local dates,
+	// even if the proxy was down for weeks. The saved occurrence bounds the scan.
+	cursor := now.Add(-72 * time.Hour)
+	if pending.Time.After(cursor) {
+		cursor = pending.Time
+	}
+	latest := pending
+	for {
+		next, ok := nextScheduledRun(cfg, cursor)
+		if !ok || next.Time.After(now) {
+			return latest
+		}
+		latest = next
+		cursor = next.Time
+	}
+}
+
+func (w *warmer) runScheduled(next scheduledRun, now time.Time) {
+	source := "schedule:" + next.ID
+	fields := map[string]any{
+		"source": source, "configured_at": next.BaseTime.Format(time.RFC3339), "scheduled_at": next.Time.Format(time.RFC3339),
+	}
+	if now.Sub(next.Time) >= time.Minute {
+		w.recordLog("info", "schedule.caught_up", "Catching up on the latest scheduled Codex ping", fields)
+	}
+	w.recordLog("info", "schedule.triggered", "Codex warm-up schedule triggered", fields)
+	if _, errRun := w.Run(source); errRun != nil {
+		w.recordLog("error", "schedule.failed", "Scheduled Codex warm-up failed", fields)
+	}
+}
+
+func waitForScheduledTime(scheduledAt time.Time, stop <-chan struct{}) bool {
+	for {
 		select {
 		case <-stop:
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-			return
+			return false
+		default:
+		}
+		remaining := time.Until(scheduledAt)
+		if remaining <= 0 {
+			return true
+		}
+		// macOS's monotonic clock can pause during sleep. Recheck wall time
+		// after short waits so an overnight sleep can't delay a ping by hours.
+		timer := time.NewTimer(min(remaining, scheduleClockCheck))
+		select {
+		case <-stop:
+			timer.Stop()
+			return false
 		case <-timer.C:
-			source := "schedule:" + next.ID
-			w.recordLog("info", "schedule.triggered", "Codex warm-up schedule triggered", map[string]any{
-				"source":       source,
-				"scheduled_at": next.Time.Format(time.RFC3339),
-			})
-			if _, errRun := w.Run(source); errRun != nil {
-				w.recordLog("error", "schedule.failed", "Scheduled Codex warm-up failed", map[string]any{
-					"source": source,
-					"error":  errRun.Error(),
-				})
-			}
 		}
 	}
 }
 
 func nextScheduledRun(cfg pluginConfig, now time.Time) (scheduledRun, bool) {
-	location, errLocation := time.LoadLocation(cfg.Timezone)
-	if errLocation != nil {
+	runs := nextRuns(cfg, now)
+	if len(runs) == 0 {
 		return scheduledRun{}, false
 	}
-	current := now.In(location)
-	var next scheduledRun
-	found := false
-	for _, item := range cfg.Schedules {
-		if !scheduleEnabled(item) {
-			continue
-		}
-		clock, errParse := time.Parse("15:04", item.At)
-		if errParse != nil {
-			continue
-		}
-		candidate := time.Date(current.Year(), current.Month(), current.Day(), clock.Hour(), clock.Minute(), 0, 0, location)
-		if !candidate.After(current) {
-			candidate = candidate.AddDate(0, 0, 1)
-		}
-		if !found || candidate.Before(next.Time) {
-			next = scheduledRun{ID: item.ID, At: item.At, Time: candidate}
-			found = true
-		}
-	}
-	return next, found
+	return runs[0], true
 }
 
 func (w *warmer) Run(source string) ([]warmResult, error) {
@@ -601,6 +685,8 @@ func nextRuns(cfg pluginConfig, now time.Time) []scheduledRun {
 		return []scheduledRun{}
 	}
 	current := now.In(location)
+	// Advance calendar dates in UTC so gaps in the configured zone don't shift them.
+	today := time.Date(current.Year(), current.Month(), current.Day(), 0, 0, 0, 0, time.UTC)
 	runs := make([]scheduledRun, 0, len(cfg.Schedules))
 	for _, item := range cfg.Schedules {
 		if !scheduleEnabled(item) {
@@ -610,14 +696,31 @@ func nextRuns(cfg pluginConfig, now time.Time) []scheduledRun {
 		if errParse != nil {
 			continue
 		}
-		candidate := time.Date(current.Year(), current.Month(), current.Day(), clock.Hour(), clock.Minute(), 0, 0, location)
-		if !candidate.After(current) {
-			candidate = candidate.AddDate(0, 0, 1)
+		// A delayed run from yesterday can fall after midnight.
+		for offset := -1; offset <= 2; offset++ {
+			day := today.AddDate(0, 0, offset)
+			baseTime := time.Date(day.Year(), day.Month(), day.Day(), clock.Hour(), clock.Minute(), 0, 0, location)
+			// A local time skipped by a clock change must not run at a different time.
+			if baseTime.Day() != day.Day() || baseTime.Hour() != clock.Hour() || baseTime.Minute() != clock.Minute() {
+				continue
+			}
+			candidate := baseTime.Add(scheduleDelay(cfg, item, baseTime))
+			if !candidate.After(now) {
+				continue
+			}
+			runs = append(runs, scheduledRun{ID: item.ID, At: item.At, BaseTime: baseTime, Time: candidate})
+			break
 		}
-		runs = append(runs, scheduledRun{ID: item.ID, At: item.At, Time: candidate})
 	}
-	sort.Slice(runs, func(i, j int) bool { return runs[i].Time.Before(runs[j].Time) })
+	sort.SliceStable(runs, func(i, j int) bool { return runs[i].Time.Before(runs[j].Time) })
 	return runs
+}
+
+func scheduleDelay(cfg pluginConfig, item schedule, baseTime time.Time) time.Duration {
+	// Give each occurrence a stable pseudorandom delay so reloads never move it.
+	key := cfg.StateFile + "\x00" + cfg.Timezone + "\x00" + item.ID + "\x00" + baseTime.Format(time.RFC3339)
+	digest := sha256.Sum256([]byte(key))
+	return time.Duration(1+binary.BigEndian.Uint64(digest[:8])%10) * time.Minute
 }
 
 func (w *warmer) Logs() []logEntry {
@@ -681,7 +784,7 @@ func sanitizeLogFields(fields map[string]any) map[string]any {
 			case int, float64:
 				out[key] = value
 			}
-		case "scheduled_at":
+		case "scheduled_at", "configured_at":
 			if v, ok := value.(string); ok {
 				if parsed, err := time.Parse(time.RFC3339, v); err == nil {
 					out[key] = parsed.Format(time.RFC3339)

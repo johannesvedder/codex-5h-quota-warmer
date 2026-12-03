@@ -17,11 +17,12 @@ import (
 const runStateSchemaVersion = 1
 
 type runState struct {
-	SchemaVersion int          `json:"schema_version"`
-	LastRun       time.Time    `json:"last_run"`
-	LastSource    string       `json:"last_source,omitempty"`
-	LastResults   []warmResult `json:"last_results"`
-	Logs          []logEntry   `json:"logs"`
+	SchemaVersion   int          `json:"schema_version"`
+	LastRun         time.Time    `json:"last_run"`
+	LastSource      string       `json:"last_source,omitempty"`
+	LastResults     []warmResult `json:"last_results"`
+	Logs            []logEntry   `json:"logs"`
+	NextScheduledAt time.Time    `json:"next_scheduled_at,omitzero"`
 }
 
 func defaultStateFile() string {
@@ -197,6 +198,7 @@ func (w *warmer) persistLocked() error {
 	}
 	errWrite := writeRunState(w.stateFile, runState{
 		LastRun: w.lastRun, LastSource: w.lastSource, LastResults: w.lastResults, Logs: w.logs,
+		NextScheduledAt: w.planned.Time,
 	})
 	if errWrite != nil {
 		w.stateError = "Unable to save warm-up history"

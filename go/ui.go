@@ -56,7 +56,7 @@ const statusPageHTML = `<!doctype html>
       <div class="field"><label for="max-logs">Log entry limit</label><input id="max-logs" type="number" min="1" max="2000"></div>
     </div>
     <div class="field" style="margin-top:12px"><label for="prompt">Ping message</label><textarea id="prompt" maxlength="4096" required></textarea></div>
-    <div style="margin-top:20px"><h3>Daily schedule</h3><p class="hint">Times use the time zone above.</p><div id="schedules"></div>
+    <div style="margin-top:20px"><h3>Daily schedule</h3><p class="hint">Times use the time zone above. Each scheduled run starts after a random delay of 1–10 minutes.</p><div id="schedules"></div>
       <div class="row" style="margin-top:12px"><button id="add-schedule" type="button" disabled class="secondary">Add time</button><button id="save-settings" type="button" disabled>Save settings</button></div>
     </div>
   </section>

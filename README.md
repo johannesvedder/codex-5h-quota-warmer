@@ -49,7 +49,9 @@ plugins:
           enabled: true
 ```
 
-Each enabled schedule executes once daily in the configured IANA timezone. The plugin waits for the next daily time after startup and does not perform a startup warm-up. Duplicate enabled schedule times are rejected.
+Each enabled schedule uses the configured IANA time zone and adds a pseudorandom delay of 1–10 minutes to each daily occurrence. The delay is stable for that occurrence across restarts. If two rows land on the same minute, one run covers both. On a daylight-saving transition, the scheduler skips a time that does not occur and chooses one occurrence of a repeated time. A new schedule starts at its next daily time. Use `schedules: []` to set the first schedule from the dashboard. Duplicate enabled times are rejected.
+
+If CLIProxyAPI or its host was offline at the scheduled time, the plugin attempts the latest pending ping once when it resumes. The activity log marks runs delayed by at least a minute as `schedule.caught_up`. The plugin saves the next scheduled time before dispatching each scheduled ping so a restart does not replay it. Scheduled pings require writable history storage.
 
 The plugin writes the latest run, per-credential results, and up to `max_log_entries` log entries to `state_file` using a temporary file and replacement (atomic on Unix). The file is created with owner-only permissions. The default path uses the operating system's user configuration directory. For Docker, set `state_file` to a path on a persistent volume, such as a writable path under the mounted plugin directory shown above. The Management key, credential tokens, raw upstream errors, credential IDs and labels are not stored there. Saved results use per-run credential numbers; live authenticated results can still display labels. State files must be JSON files directly within `plugins/state` or the default plugin configuration directory. Existing custom paths outside these directories must be migrated by the deployment operator. History from releases before persistent state was added remains available only in the host logs.
 
