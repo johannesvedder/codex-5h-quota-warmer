@@ -123,7 +123,7 @@ func TestManagementRoutes(t *testing.T) {
 }
 
 func TestBrowserDoesNotPersistCredentials(t *testing.T) {
-	for _, forbidden := range []string{"localStorage.setItem", "sessionStorage.setItem", "localStorage.getItem", "sessionStorage.getItem"} {
+	for _, forbidden := range []string{"localStorage.setItem", "sessionStorage.setItem", "sessionStorage.getItem", `type="password"`} {
 		if strings.Contains(statusPageHTML, forbidden) {
 			t.Fatalf("browser storage access: %s", forbidden)
 		}

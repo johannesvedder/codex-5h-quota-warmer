@@ -1,6 +1,6 @@
 # Codex Five-Hour Quota Warmer
 
-`codex-5h-quota-warmer` is a Go dynamic-library plugin for CLIProxyAPI. It sends one non-streaming OpenAI-compatible message through every currently active Codex credential at configured daily times. Each request uses the exact credential ID returned by `host.auth.list`.
+`codex-5h-quota-warmer` is a Go dynamic-library plugin for CLIProxyAPI. It sends one non-streaming OpenAI-compatible message through each enabled Codex OAuth credential at configured daily times. Each request uses the exact credential ID returned by `host.auth.list`. On CLIProxyAPI 8.1.7, this callback lists file-backed OAuth credentials and omits Codex API keys configured in YAML.
 
 The plugin only selects credentials where all of the following are true:
 
@@ -18,11 +18,9 @@ The plugin registers a browser resource at:
 /v0/resource/plugins/codex-5h-quota-warmer/status
 ```
 
-The page provides a manual warm-up button, editable daily schedule rows, the next scheduled execution time for every enabled row, the latest credential-level results, and a bounded persistent log. Enter the Management key to load these data; the page does not persist it. Before the first run, the latest execution time is shown as unavailable.
+Sign in to CLIProxyAPI's Management Center with **Remember password** enabled, then open **Codex Quota Warmer** in the sidebar or visit the resource on the same origin. The plugin reuses the remembered session for local management requests and does not store a separate key. Under **Daily schedule**, select **Add time**, choose a time in the configured time zone, and select **Save settings**. Leave the schedule empty to use **Run now** on demand. The dashboard shows the next scheduled pings, per-account results, and the activity log.
 
-The resource page carries no management data. Enter a CPA Management key in the page before it requests protected APIs. The key is held only in the current page. Legacy browser-storage entries are removed when this page is opened.
-
-The page writes settings through CLIProxyAPI's standard plugin configuration endpoint. This preserves the configured `enabled` and `priority` values while updating the plugin-owned settings.
+The page updates the plugin-owned settings through CLIProxyAPI's configuration endpoint and preserves host-owned settings such as `enabled` and `priority`.
 
 ## Configuration
 
@@ -59,7 +57,7 @@ Use the Management UI to add, edit, enable, or delete rows. The same operations 
 
 ```text
 GET /v0/management/plugins/codex-5h-quota-warmer/config
-PUT /v0/management/plugins/codex-5h-quota-warmer/config
+PATCH /v0/management/plugins/codex-5h-quota-warmer/config
 ```
 
 ## Plugin Management API
